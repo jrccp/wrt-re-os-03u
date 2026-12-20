@@ -81,7 +81,28 @@ jobs:
           make -j"$(nproc)" tools/install V=s > ../diagnostic/tools.log 2>&1 || { tail -n 100 ../diagnostic/tools.log; exit 1; }
           make -j"$(nproc)" toolchain/install V=s > ../diagnostic/toolchain.log 2>&1 || { tail -n 100 ../diagnostic/toolchain.log; exit 1; }
           make -j"$(nproc)" target/linux/compile V=s > ../diagnostic/kernel.log 2>&1 || { tail -n 100 ../diagnostic/kernel.log; exit 1; }
+          # DTB target reconfigures the tree; capture provenance immediately after actual kernel build.
+          kconfig=$(find build_dir -path '*/linux-6.12.122/.config' -print -quit)
+          test -n "$kconfig"
+          kernel=$(dirname "$kconfig")
+          cp "$kconfig" ../diagnostic/linux-config.txt
+          cp .config ../diagnostic/openwrt-config-after-kernel.txt
+          cp "$kernel/.config.set" ../diagnostic/linux-config-set-after-kernel.txt
+          for option in CONFIG_BPF CONFIG_BPF_SYSCALL CONFIG_DEBUG_INFO_BTF CONFIG_BPF_JIT; do grep -Fx "$option=y" ../diagnostic/linux-config.txt; done
+          grep -Fx '# CONFIG_DEBUG_INFO_REDUCED is not set' ../diagnostic/linux-config.txt
+          readelf -SW "$kernel/vmlinux" | tee ../diagnostic/vmlinux-sections.txt
+          grep -E '\.BTF[[:space:]]' ../diagnostic/vmlinux-sections.txt
+          readelf -sW "$kernel/vmlinux" > ../diagnostic/vmlinux-symbols-all.tmp
+          grep -E '[[:space:]](__start_BTF|__stop_BTF)$' ../diagnostic/vmlinux-symbols-all.tmp | tee ../diagnostic/vmlinux-btf-symbols.txt
+          grep -q ' __start_BTF$' ../diagnostic/vmlinux-btf-symbols.txt
+          grep -q ' __stop_BTF$' ../diagnostic/vmlinux-btf-symbols.txt
+          rm ../diagnostic/vmlinux-symbols-all.tmp
+          sha256sum "$kernel/vmlinux" "$kernel/arch/arm64/boot/Image" | tee ../diagnostic/kernel-before-dtb-sha256.txt
           make -j"$(nproc)" target/linux/dtb V=s > ../diagnostic/dtb.log 2>&1 || { tail -n 100 ../diagnostic/dtb.log; exit 1; }
+          cp "$kconfig" ../diagnostic/linux-config-after-dtb.txt
+          cp .config ../diagnostic/openwrt-config-after-dtb.txt
+          cp "$kernel/.config.set" ../diagnostic/linux-config-set-after-dtb.txt
+          sha256sum -c ../diagnostic/kernel-before-dtb-sha256.txt
       - name: Verify real kernel and compare diagnostic FITs
         shell: bash
         working-directory: source
@@ -90,11 +111,11 @@ jobs:
           kconfig=$(find build_dir -path '*/linux-6.12.122/.config' -print -quit)
           test -n "$kconfig"
           kernel=$(dirname "$kconfig")
-          cp "$kconfig" ../diagnostic/linux-config.txt
-          for option in CONFIG_BPF CONFIG_BPF_SYSCALL CONFIG_DEBUG_INFO_BTF CONFIG_BPF_JIT; do grep -Fx "$option=y" "$kconfig"; done
-          readelf -S "$kernel/vmlinux" | tee ../diagnostic/vmlinux-sections.txt
+          sha256sum -c ../diagnostic/kernel-before-dtb-sha256.txt
+          for option in CONFIG_BPF CONFIG_BPF_SYSCALL CONFIG_DEBUG_INFO_BTF CONFIG_BPF_JIT; do grep -Fx "$option=y" ../diagnostic/linux-config.txt; done
+          readelf -SW "$kernel/vmlinux" | tee ../diagnostic/vmlinux-sections.txt
           grep -E '\.BTF[[:space:]]' ../diagnostic/vmlinux-sections.txt
-          dtb=$(find build_dir -name 'ipq5018-re-cs-03.dtb' -print -quit)
+          dtb=$(find build_dir -name 'image-ipq5018-re-cs-03.dtb' -print -quit)
           test -n "$dtb"
           dtc -I dtb -O dts "$dtb" > ../diagnostic/compiled-dtb.txt
           grep -F 'mmc-hs200-1_8v' ../diagnostic/compiled-dtb.txt
@@ -103,7 +124,7 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           cp "$kernel/arch/arm64/boot/Image" "$tmp/Image"
           cp "$dtb" "$tmp/board.dtb"
-          staging_dir/host/bin/libdeflate-gzip -f -12 -k -S .gz "$tmp/Image"
+          staging_dir/host/bin/libdeflate-gzip -f -12 -c "$tmp/Image" > "$tmp/Image.gz"
           staging_dir/host/bin/lzma e "$tmp/Image" -lc1 -lp2 -pb2 "$tmp/Image.lzma"
           python3 - "$tmp" <<'PY'
           import gzip,lzma,sys
