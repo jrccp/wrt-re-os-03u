@@ -1,0 +1,133 @@
+name: Nezha board and kernel preflight (no flashable outputs)
+on:
+  push:
+    branches: [nezha-board-preflight-20261221]
+    paths: [.github/workflows/nezha-6.12-board-preflight.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  board-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang llvm lld bison flex g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3-distutils-extra python3-setuptools rsync swig unzip zlib1g-dev file wget curl dwarves ccache zstd device-tree-compiler
+      - name: Pin source and check board patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/diagnostic"
+          git clone --filter=blob:none --no-checkout https://github.com/openwrt/openwrt.git source
+          cd source
+          git checkout --detach 28b2ec11ef18b9db015c31c58c1f1b9693b3ed73
+          git show -s --format='%H %cI' HEAD | tee ../diagnostic/openwrt.txt
+          cat target/linux/generic/kernel-6.12 | tee ../diagnostic/kernel-version.txt
+          grep -F '6.12.122' target/linux/generic/kernel-6.12
+          curl --fail --retry 3 --location https://raw.githubusercontent.com/wdrma2010/JDC-Re_os_03u/653aca68588c374a8f1cb92f6a19ac8ee2f1b223/patches/re-cs-03-mainline.patch -o board.patch
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("board.patch"); s=p.read_text()
+          old=" \tlinksys,mx2000)\n \t\tcaldata_extract \"0:ART\" 0x26800 0x20000\n \t\tlabel_mac=$(mtd_get_mac_ascii devinfo hw_mac_addr)"
+          assert s.count(old)==1
+          p.write_text(s.replace(old,old.replace("0:ART","0:art")))
+          PY
+          echo 'c0a96e835a9b82501a51fc26c99cae80edf9c9370e0096f6314593e101c54c33  board.patch' | sha256sum -c -
+          git apply --check --binary board.patch
+          git apply --binary board.patch
+          dts=target/linux/qualcommax/files/arch/arm64/boot/dts/qcom/ipq5018-re-cs-03.dts
+          grep -F '/delete-property/ mmc-hs400-1_8v;' "$dts"
+          grep -F 'mmc-hs200-1_8v;' "$dts"
+          cp "$dts" ../diagnostic/board.dts.txt
+          git diff -- target/linux/qualcommax > ../diagnostic/board.patch.txt
+          cat > feeds.conf <<'EOF'
+          src-git packages https://github.com/openwrt/packages.git^25909394703f217016ee7fbc1b850943a3510d33
+          src-git luci https://github.com/openwrt/luci.git^53873665469e2444ba9fd73d7c460238a60c3cc6
+          src-git routing https://github.com/openwrt/routing.git^bfe1c696846e6c5bf69df97d155f639879cf9729
+          src-git telephony https://github.com/openwrt/telephony.git^c58ec5a6703966dcccb53d0919698c8aba3a9ef5
+          src-git video https://github.com/openwrt/video.git^094bf58da6682f895255a35a84349a79dab4bf95
+          EOF
+          cp feeds.conf ../diagnostic/feeds.txt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          for feed in packages luci routing telephony video; do git -C feeds/$feed show -s --format='%H %cI' HEAD; done | tee ../diagnostic/feeds-sha.txt
+      - name: Configure native BTF and compile kernel only
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          cat > .config <<'EOF'
+          CONFIG_TARGET_qualcommax=y
+          CONFIG_TARGET_qualcommax_ipq50xx=y
+          CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_jdcloud_re-cs-03=y
+          CONFIG_DEVEL=y
+          CONFIG_BPF_TOOLCHAIN_HOST=y
+          CONFIG_BPF_TOOLCHAIN_HOST_PATH="/usr"
+          CONFIG_KERNEL_CC_OPTIMIZE_FOR_SIZE=y
+          CONFIG_KERNEL_DEBUG_INFO=y
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          # CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
+          CONFIG_KERNEL_KPROBES=y
+          CONFIG_KERNEL_BPF_EVENTS=y
+          CONFIG_KERNEL_CGROUP_BPF=y
+          CONFIG_KERNEL_XDP_SOCKETS=y
+          EOF
+          make defconfig
+          cp .config ../diagnostic/openwrt-config.txt
+          grep -Fx 'CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_jdcloud_re-cs-03=y' .config
+          grep -Fx 'CONFIG_KERNEL_DEBUG_INFO_BTF=y' .config
+          make -j"$(nproc)" tools/install V=s > ../diagnostic/tools.log 2>&1 || { tail -n 100 ../diagnostic/tools.log; exit 1; }
+          make -j"$(nproc)" toolchain/install V=s > ../diagnostic/toolchain.log 2>&1 || { tail -n 100 ../diagnostic/toolchain.log; exit 1; }
+          make -j"$(nproc)" target/linux/compile V=s > ../diagnostic/kernel.log 2>&1 || { tail -n 100 ../diagnostic/kernel.log; exit 1; }
+          make -j"$(nproc)" target/linux/dtb V=s > ../diagnostic/dtb.log 2>&1 || { tail -n 100 ../diagnostic/dtb.log; exit 1; }
+      - name: Verify real kernel and compare diagnostic FITs
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          kconfig=$(find build_dir -path '*/linux-6.12.122/.config' -print -quit)
+          test -n "$kconfig"
+          kernel=$(dirname "$kconfig")
+          cp "$kconfig" ../diagnostic/linux-config.txt
+          for option in CONFIG_BPF CONFIG_BPF_SYSCALL CONFIG_DEBUG_INFO_BTF CONFIG_BPF_JIT; do grep -Fx "$option=y" "$kconfig"; done
+          readelf -S "$kernel/vmlinux" | tee ../diagnostic/vmlinux-sections.txt
+          grep -E '\.BTF[[:space:]]' ../diagnostic/vmlinux-sections.txt
+          dtb=$(find build_dir -name 'ipq5018-re-cs-03.dtb' -print -quit)
+          test -n "$dtb"
+          dtc -I dtb -O dts "$dtb" > ../diagnostic/compiled-dtb.txt
+          grep -F 'mmc-hs200-1_8v' ../diagnostic/compiled-dtb.txt
+          ! grep -q 'mmc-hs400-1_8v' ../diagnostic/compiled-dtb.txt
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          cp "$kernel/arch/arm64/boot/Image" "$tmp/Image"
+          cp "$dtb" "$tmp/board.dtb"
+          staging_dir/host/bin/libdeflate-gzip -f -12 -k -S .gz "$tmp/Image"
+          staging_dir/host/bin/lzma e "$tmp/Image" -lc1 -lp2 -pb2 "$tmp/Image.lzma"
+          python3 - "$tmp" <<'PY'
+          import gzip,lzma,sys
+          from pathlib import Path
+          p=Path(sys.argv[1]); raw=(p/'Image').read_bytes()
+          assert gzip.decompress((p/'Image.gz').read_bytes())==raw
+          assert lzma.decompress((p/'Image.lzma').read_bytes(),format=lzma.FORMAT_ALONE)==raw
+          PY
+          for comp in gzip lzma; do
+            ext=lzma; [ "$comp" != gzip ] || ext=gz
+            scripts/mkits.sh -D jdcloud_re-cs-03 -o "$tmp/$comp.its" -k "$tmp/Image.$ext" -C "$comp" -d "$tmp/board.dtb" -a 0x41000000 -e 0x41000000 -c config@mp03.5-c2 -A arm64 -v 6.12.122
+            staging_dir/host/bin/mkimage -f "$tmp/$comp.its" "$tmp/$comp.itb"
+            staging_dir/host/bin/mkimage -l "$tmp/$comp.itb" > "../diagnostic/$comp-fit.txt"
+            bytes=$(stat -c %s "$tmp/$comp.itb")
+            printf '%s FIT: %s bytes; inherited 6MiB reference 6291456; delta %s bytes\n' "$comp" "$bytes" "$((6291456-bytes))" | tee -a ../diagnostic/size.txt
+          done
+          echo 'Diagnostic only. Actual RE-OS-03U identity, installed U-Boot, eMMC layout and upgrade procedure remain unconfirmed. No flashable files are attached.' | tee ../diagnostic/limitations.txt
+      - name: Upload diagnostic text only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: nezha-preflight-text-only
+          path: |
+            diagnostic/*.txt
+            diagnostic/*.log
+          if-no-files-found: warn
+          retention-days: 7
