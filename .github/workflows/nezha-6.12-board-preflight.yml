@@ -82,9 +82,15 @@ jobs:
           make -j"$(nproc)" toolchain/install V=s > ../diagnostic/toolchain.log 2>&1 || { tail -n 100 ../diagnostic/toolchain.log; exit 1; }
           make -j"$(nproc)" target/linux/compile V=s > ../diagnostic/kernel.log 2>&1 || { tail -n 100 ../diagnostic/kernel.log; exit 1; }
           # DTB target reconfigures the tree; capture provenance immediately after actual kernel build.
-          kconfig=$(find build_dir -path '*/linux-6.12.122/.config' -print -quit)
-          test -n "$kconfig"
+          # Select only the qualcommax target kernel, never linux headers in toolchain-*.
+          mapfile -t configs < <(find build_dir/target-* -type f -path '*/linux-qualcommax_ipq50xx/linux-6.12.122/.config' -print)
+          printf '%s\n' "${configs[@]}" | tee ../diagnostic/target-kernel-paths.txt
+          test "${#configs[@]}" -eq 1
+          kconfig="${configs[0]}"
           kernel=$(dirname "$kconfig")
+          test -s "$kernel/.config.set"
+          test -s "$kernel/vmlinux"
+          test -s "$kernel/arch/arm64/boot/Image"
           cp "$kconfig" ../diagnostic/linux-config.txt
           cp .config ../diagnostic/openwrt-config-after-kernel.txt
           cp "$kernel/.config.set" ../diagnostic/linux-config-set-after-kernel.txt
@@ -108,15 +114,18 @@ jobs:
         working-directory: source
         run: |
           set -euo pipefail
-          kconfig=$(find build_dir -path '*/linux-6.12.122/.config' -print -quit)
-          test -n "$kconfig"
+          kconfig=$(cat ../diagnostic/target-kernel-paths.txt)
+          case "$kconfig" in build_dir/target-*/linux-qualcommax_ipq50xx/linux-6.12.122/.config) ;; *) exit 1 ;; esac
+          test -f "$kconfig"
           kernel=$(dirname "$kconfig")
           sha256sum -c ../diagnostic/kernel-before-dtb-sha256.txt
           for option in CONFIG_BPF CONFIG_BPF_SYSCALL CONFIG_DEBUG_INFO_BTF CONFIG_BPF_JIT; do grep -Fx "$option=y" ../diagnostic/linux-config.txt; done
           readelf -SW "$kernel/vmlinux" | tee ../diagnostic/vmlinux-sections.txt
           grep -E '\.BTF[[:space:]]' ../diagnostic/vmlinux-sections.txt
-          dtb=$(find build_dir -name 'image-ipq5018-re-cs-03.dtb' -print -quit)
-          test -n "$dtb"
+          mapfile -t dtbs < <(find "$(dirname "$kernel")" -type f -name 'image-ipq5018-re-cs-03.dtb' -print)
+          printf '%s\n' "${dtbs[@]}" | tee ../diagnostic/target-dtb-paths.txt
+          test "${#dtbs[@]}" -eq 1
+          dtb="${dtbs[0]}"
           dtc -I dtb -O dts "$dtb" > ../diagnostic/compiled-dtb.txt
           grep -F 'mmc-hs200-1_8v' ../diagnostic/compiled-dtb.txt
           ! grep -q 'mmc-hs400-1_8v' ../diagnostic/compiled-dtb.txt
